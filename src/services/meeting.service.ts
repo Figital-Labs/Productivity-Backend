@@ -7,6 +7,7 @@ import {
   temperatureFor,
 } from "../lib/ai-config.js";
 import { logRaw } from "../lib/ai-log.js";
+import { usableAudio } from "../lib/audio.js";
 import { AppError, ConflictError, NotFoundError } from "../lib/errors.js";
 import { log } from "../lib/logger.js";
 import prisma from "../lib/prisma.js";
@@ -627,7 +628,24 @@ export async function runProcessing(
     ...anchors,
   });
 
-  const allMedia = [...media.audioClips, ...media.images];
+  // A recorder starved of mic input emits a few-byte clip; one of those makes Gemini reject the
+  // whole request. Skip them here (the stored object is untouched).
+  const audioClips = usableAudio(media.audioClips);
+  const dropped = media.audioClips.length - audioClips.length;
+  if (dropped > 0) {
+    log.warn("meeting", "empty audio skipped", { meetingId, userId: caller.id, dropped });
+    // Nothing left to summarise: fail rather than let the model invent one, which would also
+    // lock the meeting as processed.
+    if (audioClips.length === 0 && media.images.length === 0 && !meeting.notes?.trim()) {
+      throw new AppError(
+        "MEETING_NO_AUDIO",
+        400,
+        "No audio was captured. Please record the meeting again.",
+      );
+    }
+  }
+
+  const allMedia = [...audioClips, ...media.images];
   const totalBytes = allMedia.reduce((n, m) => n + m.buffer.length, 0);
   if (totalBytes > MAX_INLINE_BYTES) {
     log.warn("meeting", "payload too large", { meetingId, userId: caller.id, bytes: totalBytes });
@@ -641,7 +659,7 @@ export async function runProcessing(
   log.info("meeting", "ai input", {
     meetingId,
     userId: caller.id,
-    clips: media.audioClips.length,
+    clips: audioClips.length,
     images: media.images.length,
     bytes: totalBytes,
     notesLen: meeting.notes?.length ?? 0,
